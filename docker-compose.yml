@@ -1,0 +1,20 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=sqlite:////data/orbitboard.db
+      - ORBITBOARD_SECRET_KEY=${ORBITBOARD_SECRET_KEY:-change-me-in-production}
+    volumes:
+      - orbitboard_data:/data
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+
+volumes:
+  orbitboard_data:
