@@ -967,3 +967,98 @@ button, input, select, textarea {
   .metrics-strip { grid-template-columns: repeat(2, 1fr); }
   .grid-2 { grid-template-columns: 1fr; }
 }
+
+/* ---------- Live Presence & Agent Tracking ---------- */
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+}
+.live-pill.connected {
+  background: #ECFDF5;
+  border-color: #A7F3D0;
+  color: #065F46;
+}
+.live-pill.offline {
+  background: #FEF2F2;
+  border-color: #FECACA;
+  color: #991B1B;
+}
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #94A3B8;
+}
+.live-pill.connected .live-dot {
+  background: #10B981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.22);
+}
+.live-pill.offline .live-dot {
+  background: #EF4444;
+}
+.presence-stack {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px 2px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  gap: 6px;
+}
+.presence-avatars {
+  display: inline-flex;
+  align-items: center;
+}
+.presence-avatars .avatar {
+  margin-left: -6px;
+  border: 2px solid var(--bg-surface);
+}
+.presence-avatars .avatar:first-child {
+  margin-left: 0;
+}
+.presence-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+.agent-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid #99F6E4;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+.agent-strip.blocked {
+  background: #FFFBEB;
+  border-color: #FDE68A;
+  color: #92400E;
+}
+.agent-strip-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.spin {
+  animation: orbitSpin 0.9s linear infinite;
+}
+@keyframes orbitSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+

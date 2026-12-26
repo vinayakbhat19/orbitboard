@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutGrid,
   Sparkles,
@@ -71,6 +71,15 @@ export default function App() {
   const [selectedTicket, setSelectedTicket] = useState(null);
   const [toast, setToast] = useState(null);
 
+  const [liveStatus, setLiveStatus] = useState('connecting'); // connecting | connected | offline
+  const [onlineMembers, setOnlineMembers] = useState([]);
+  const [agentStatus, setAgentStatus] = useState({
+    state: 'idle',
+    message: 'Agent connected & listening for permitted repo/IDE events.',
+    events_tracked: 0,
+  });
+  const wsRef = useRef(null);
+
   const notify = useCallback((message, isError = false) => {
     setToast({ message, isError });
     window.clearTimeout(window.__obToast);
@@ -130,6 +139,96 @@ export default function App() {
       loadWorkspaceData(activeWsId).catch((err) => notify(err.message, true));
     }
   }, [user, activeWsId, loadWorkspaceData, notify]);
+
+  // Real-time WebSocket connection per workspace with auto-reconnect
+  useEffect(() => {
+    if (!user || !activeWsId) {
+      setLiveStatus('offline');
+      setOnlineMembers([]);
+      return undefined;
+    }
+    const token = getToken();
+    if (!token) return undefined;
+
+    let cancelled = false;
+    let reconnectTimer = null;
+    let pingTimer = null;
+
+    function connect() {
+      if (cancelled) return;
+      setLiveStatus('connecting');
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = `${proto}//${window.location.host}/api/ws/${activeWsId}?token=${encodeURIComponent(token)}`;
+      const ws = new WebSocket(url);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        if (cancelled) { ws.close(); return; }
+        setLiveStatus('connected');
+        ws.send(JSON.stringify({ type: 'presence.view', view: tab }));
+        pingTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 25000);
+      };
+
+      ws.onmessage = (evt) => {
+        try {
+          const msg = JSON.parse(evt.data);
+          if (msg.event === 'presence.update') {
+            setOnlineMembers(msg.data?.online_members || []);
+            if (msg.data?.agent) setAgentStatus(msg.data.agent);
+          } else if (msg.event === 'agent.status' && msg.data) {
+            setAgentStatus(msg.data);
+          } else if (msg.event === 'integration.event') {
+            notify(`Live event: ${msg.data?.summary || msg.data?.event_type}`);
+            loadWorkspaceData(activeWsId).catch(() => {});
+          } else if (msg.event === 'agent.scan_completed') {
+            loadWorkspaceData(activeWsId).catch(() => {});
+          } else if (msg.event === 'workspace.sync') {
+            loadWorkspaceData(activeWsId).catch(() => {});
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onclose = () => {
+        window.clearInterval(pingTimer);
+        if (!cancelled) {
+          setLiveStatus('offline');
+          reconnectTimer = window.setTimeout(connect, 2500);
+        }
+      };
+      ws.onerror = () => {
+        ws.close();
+      };
+    }
+
+    connect();
+    return () => {
+      cancelled = true;
+      window.clearTimeout(reconnectTimer);
+      window.clearInterval(pingTimer);
+      if (wsRef.current) {
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+    };
+  }, [user, activeWsId, loadWorkspaceData, notify]);
+
+  // Report current tab / open ticket to workspace presence
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({
+        type: 'presence.view',
+        view: tab,
+        ticket_key: selectedTicket?.key || null,
+      }));
+    }
+  }, [tab, selectedTicket]);
 
   const activeWs = useMemo(
     () => workspaces.find((w) => w.id === activeWsId) || null,
@@ -328,6 +427,27 @@ export default function App() {
           </div>
           {activeWs && (
             <div className="topbar-actions">
+              <span className={`live-pill ${liveStatus}`}>
+                <span className="live-dot" />
+                {liveStatus === 'connected' ? 'Live' : liveStatus === 'connecting' ? 'Connecting...' : 'Reconnecting'}
+              </span>
+              {onlineMembers.length > 0 && (
+                <div className="presence-stack" title={onlineMembers.map((m) => `${m.name} (${m.role}) — ${m.ticket_key ? `viewing ${m.ticket_key}` : m.view}`).join('\n')}>
+                  <div className="presence-avatars">
+                    {onlineMembers.slice(0, 4).map((m) => (
+                      <span
+                        key={m.user_id}
+                        className="avatar avatar-sm"
+                        style={{ background: m.avatar_color }}
+                        title={`${m.name} (${m.role.replace('_', ' ')}) · ${m.ticket_key ? m.ticket_key : m.view}`}
+                      >
+                        {m.name.slice(0, 1)}
+                      </span>
+                    ))}
+                  </div>
+                  <span className="presence-count">{onlineMembers.length} online</span>
+                </div>
+              )}
               <button type="button" className="btn btn-secondary" onClick={handleAgentScan} disabled={scanning}>
                 <RefreshCw size={15} className={scanning ? 'spin' : ''} />
                 <span>{scanning ? 'Scanning...' : `Run Agent Scan${pendingEventsCount ? ` (${pendingEventsCount})` : ''}`}</span>
@@ -346,6 +466,18 @@ export default function App() {
         </header>
 
         <div className="content">
+          {activeWs && (
+            <div className={`agent-strip ${agentStatus.state === 'permission_blocked' ? 'blocked' : ''}`}>
+              <div className="agent-strip-main">
+                <Sparkles size={15} className={agentStatus.state === 'scanning' ? 'spin' : ''} />
+                <strong>Agent {agentStatus.state === 'scanning' ? 'Scanning' : agentStatus.state === 'permission_blocked' ? 'Blocked' : 'Live'}:</strong>
+                <span>{agentStatus.message}</span>
+              </div>
+              <span className="mono" style={{ fontSize: 11.5 }}>
+                {integrations.filter((i) => i.status === 'active').length} active source(s) · {agentStatus.events_tracked || 0} tracked
+              </span>
+            </div>
+          )}
           {!activeWs ? (
             <div className="panel" style={{ maxWidth: 520, margin: '48px auto', textAlign: 'center', padding: 36 }}>
               <h2>Welcome to OrbitBoard</h2>

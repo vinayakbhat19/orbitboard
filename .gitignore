@@ -13,3 +13,5 @@ frontend/dist/
 .env
 .DS_Store
 *.log
+.cloudrun_deploy/
+.firebaserc

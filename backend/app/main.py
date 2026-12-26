@@ -3,10 +3,13 @@ import re
 import secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 from .agent import (
@@ -15,6 +18,7 @@ from .agent import (
     run_permission_scoped_scan,
     suggest_for_manual_ticket,
 )
+from .realtime import manager
 from .database import Base, SessionLocal, engine, get_db
 from .models import (
     AgentFinding,
@@ -94,6 +98,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+WS_MUTATION_RE = re.compile(r"^/api/workspaces/(\d+)/([^/]+)")
+
+
+@app.middleware("http")
+async def realtime_sync_middleware(request, call_next):
+    response = await call_next(request)
+    if request.method in {"POST", "PATCH", "PUT", "DELETE"} and response.status_code < 400:
+        m = WS_MUTATION_RE.match(request.url.path)
+        if m:
+            ws_id = int(m.group(1))
+            resource = m.group(2)
+            await manager.broadcast(
+                ws_id,
+                "workspace.sync",
+                {
+                    "resource": resource,
+                    "method": request.method,
+                    "path": request.url.path,
+                },
+            )
+    return response
+
 
 
 def utcnow() -> datetime:
@@ -722,14 +749,15 @@ def toggle_integration(
 
 
 @app.post("/api/workspaces/{workspace_id}/integrations/{integration_id}/events", response_model=IntegrationEventOut)
-def ingest_integration_event(
+async def ingest_integration_event(
     workspace_id: int,
     integration_id: int,
     payload: IntegrationEventCreate,
+    auto_scan: bool = Query(default=True),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    require_membership(db, workspace_id, current_user.id)
+    ws, _ = require_membership(db, workspace_id, current_user.id)
     integ = (
         db.query(Integration)
         .filter(Integration.id == integration_id, Integration.workspace_id == workspace_id)
@@ -764,6 +792,61 @@ def ingest_integration_event(
     )
     db.commit()
     db.refresh(ev)
+
+    await manager.broadcast(
+        workspace_id,
+        "integration.event",
+        {
+            "integration_id": integ.id,
+            "integration_name": integ.name,
+            "event_type": ev.event_type,
+            "summary": ev.summary,
+            "branch": ev.branch,
+            "author_name": ev.author_name,
+        },
+    )
+
+    if auto_scan:
+        scope = ensure_permission_scope(db, workspace_id)
+        can_read = (
+            (ev.event_type in {"push", "pull_request", "ci_passed", "security_alert"} and scope.can_read_repos)
+            or (ev.event_type in {"ide_todo", "test_failure"} and scope.can_read_ide_events)
+        )
+        if can_read and integ.status == "active":
+            await manager.set_agent_status(
+                workspace_id,
+                "scanning",
+                f"Tracking {ev.event_type} on {integ.name} ({ev.branch})...",
+            )
+            scanned, created, auto_updated, _reason = run_permission_scoped_scan(
+                db, ws, actor_id=None, actor_name="Orbit Agent (Live)"
+            )
+            db.refresh(ev)
+            prev_total = manager.get_agent_status(workspace_id).get("events_tracked", 0)
+            await manager.set_agent_status(
+                workspace_id,
+                "tracking",
+                f"Tracked {ev.event_type} on {ev.branch} → {len(created)} finding(s), {auto_updated} ticket(s) moved.",
+                events_tracked=prev_total + scanned,
+                last_scan_at=utcnow().isoformat(),
+            )
+            await manager.broadcast(
+                workspace_id,
+                "agent.scan_completed",
+                {
+                    "scanned_events": scanned,
+                    "created_findings": len(created),
+                    "auto_updated_tickets": auto_updated,
+                    "trigger": "realtime_event",
+                },
+            )
+        elif not can_read:
+            await manager.set_agent_status(
+                workspace_id,
+                "permission_blocked",
+                f"Event received on {integ.name} ({ev.event_type}), skipped because read permission is OFF.",
+            )
+
     return IntegrationEventOut(
         id=ev.id,
         integration_id=ev.integration_id,
@@ -1220,3 +1303,86 @@ def list_audit(workspace_id: int, current_user: User = Depends(get_current_user)
         )
         for r in rows
     ]
+
+
+# --- Real-Time Presence & WebSocket Channel ---
+@app.get("/api/workspaces/{workspace_id}/presence")
+def get_presence(workspace_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    require_membership(db, workspace_id, current_user.id)
+    online = manager.get_online_members(workspace_id)
+    return {
+        "online_members": online,
+        "online_count": len(online),
+        "agent": manager.get_agent_status(workspace_id),
+    }
+
+
+@app.websocket("/api/ws/{workspace_id}")
+async def workspace_websocket(
+    websocket: WebSocket,
+    workspace_id: int,
+    token: Optional[str] = Query(default=None),
+):
+    payload = decode_access_token(token or "")
+    if not payload or "sub" not in payload:
+        await websocket.close(code=4401)
+        return
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == int(payload["sub"])).first()
+        if not user:
+            await websocket.close(code=4401)
+            return
+        mem = (
+            db.query(Membership)
+            .filter(Membership.workspace_id == workspace_id, Membership.user_id == user.id)
+            .first()
+        )
+        if not mem:
+            await websocket.close(code=4403)
+            return
+        user_info = {
+            "user_id": user.id,
+            "name": user.name,
+            "email": user.email,
+            "role": mem.role,
+            "avatar_color": user.avatar_color,
+        }
+    finally:
+        db.close()
+
+    await manager.connect(workspace_id, websocket, user_info)
+    try:
+        while True:
+            msg = await websocket.receive_json()
+            msg_type = msg.get("type")
+            if msg_type == "ping":
+                await websocket.send_json({"event": "pong", "timestamp": utcnow().isoformat()})
+            elif msg_type == "presence.view":
+                await manager.update_view(
+                    workspace_id,
+                    websocket,
+                    str(msg.get("view") or "board"),
+                    msg.get("ticket_key"),
+                )
+    except WebSocketDisconnect:
+        await manager.disconnect(workspace_id, websocket)
+    except Exception:
+        await manager.disconnect(workspace_id, websocket)
+
+
+# --- Serve built React frontend in production / Cloud Run ---
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+if STATIC_DIR.is_dir():
+    assets_dir = STATIC_DIR / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    @app.get("/{full_path:path}")
+    def serve_spa(full_path: str):
+        candidate = STATIC_DIR / full_path
+        if full_path and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(STATIC_DIR / "index.html"))
+

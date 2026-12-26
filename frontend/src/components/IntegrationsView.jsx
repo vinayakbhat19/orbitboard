@@ -152,6 +152,34 @@ export default function IntegrationsView({ wsId, integrations, events, onRefresh
             </div>
           ))}
         </div>
+
+        {integrations.length > 0 && (
+          <div style={{ marginTop: 14, padding: '14px 16px', background: 'var(--accent-soft)', border: '1px solid #99F6E4', borderRadius: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
+              <div>
+                <strong style={{ fontSize: 13.5, color: 'var(--accent-ink)' }}>Connect Live Code &amp; IDE Agent</strong>
+                <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                  Run this watcher inside your local git repo, VS Code terminal, or Codespace to stream commits, branches, and TODOs in real time.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  const token = localStorage.getItem('orbitboard_token') || '<YOUR_JWT_TOKEN>';
+                  const cmd = `python3 scripts/orbit_agent.py --server ${window.location.origin} --workspace-id ${wsId} --integration-id ${integrations[0].id} --token ${token} --repo .`;
+                  navigator.clipboard?.writeText(cmd);
+                  notify('Live agent command copied!');
+                }}
+              >
+                <Copy size={13} /> Copy Command
+              </button>
+            </div>
+            <div className="code-pill" style={{ background: '#FFFFFF' }}>
+              python3 scripts/orbit_agent.py --server {window.location.origin} --workspace-id {wsId} --integration-id {integrations[0].id} --token &lt;YOUR_JWT_TOKEN&gt; --repo .
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="grid-2">

@@ -99,7 +99,7 @@ def test_full_startup_lifecycle(client):
     integ_id = int_r.json()["id"]
 
     ev_r = client.post(
-        f"/api/workspaces/{ws_id}/integrations/{integ_id}/events",
+        f"/api/workspaces/{ws_id}/integrations/{integ_id}/events?auto_scan=false",
         json={
             "event_type": "ci_passed",
             "summary": "All tests passed for AC-1",
@@ -141,3 +141,27 @@ def test_full_startup_lifecycle(client):
     tickets = client.get(f"/api/workspaces/{ws_id}/tickets", headers=auth_headers(lead_token)).json()
     ac1 = next(t for t in tickets if t["key"] == "AC-1")
     assert ac1["status"] == "completed"
+
+
+def test_websocket_realtime_presence_and_live_agent(client):
+    r = client.post("/api/auth/login", json={"email": "lead@orbitboard.dev", "password": "demo1234"})
+    assert r.status_code == 200
+    token = r.json()["token"]
+    ws_id = client.get("/api/workspaces", headers=auth_headers(token)).json()[0]["id"]
+
+    with client.websocket_connect(f"/api/ws/{ws_id}?token={token}") as ws:
+        msg = ws.receive_json()
+        assert msg["event"] == "presence.update"
+        assert msg["data"]["online_count"] >= 1
+        assert msg["data"]["online_members"][0]["role"] == "lead"
+
+        ws.send_json({"type": "presence.view", "view": "agent", "ticket_key": "NP-2"})
+        updated = ws.receive_json()
+        assert updated["event"] == "presence.update"
+        assert updated["data"]["online_members"][0]["view"] == "agent"
+        assert updated["data"]["online_members"][0]["ticket_key"] == "NP-2"
+
+        ws.send_json({"type": "ping"})
+        pong = ws.receive_json()
+        assert pong["event"] == "pong"
+
